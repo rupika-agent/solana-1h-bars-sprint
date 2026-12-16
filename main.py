@@ -43,6 +43,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
+# --- Strategy parameters (all in one place; tune only against the kit) ---
 SMA_N = 24
 MOM_FAST_N = 12
 MOM_SLOW_N = 24
@@ -57,15 +58,39 @@ DIP_SIZE_DIV = 2         # dip buys are half a momentum slot
 MAX_SLIPPAGE_BPS = 1000
 HISTORY_N = max(SMA_N, MOM_SLOW_N) + 1
 
+# --- Per-run state (reset by the harness for every execution) ---
 symbols = []
 closes = {}              # symbol -> closes (USDC price), oldest first
 trail_high = {}          # symbol -> highest close while the momentum leg holds it
 dip_entry_bar = {}       # symbol -> seq of the bar the dip buy was decided on
 
 
+def _sma(history, n):
+    """Simple moving average of the last `n` closes in `history`."""
+    return sum(history[-n:]) / n
+
+
+def _momentum(history, n):
+    """Return over the last `n` bars: close / close-n-bars-ago - 1.
+
+    Returns 0.0 when the reference close is missing or non-positive, so a
+    corrupt bar can never crash the bot or flip a signal by division.
+    """
+    base = history[-1 - n]
+    if base <= 0:
+        return 0.0
+    return history[-1] / base - 1
+
+
+def _is_uptrend(history):
+    """True when a symbol is above its SMA-24 with positive 24h momentum."""
+    return _momentum(history, MOM_SLOW_N) > 0 and history[-1] > _sma(history, SMA_N)
+
+
 def price_of(state, symbol):
+    """Latest close of `symbol` in USDC, or None when it cannot be read."""
     raw = state.close(symbol)
-    if raw is None:
+    if raw is None or raw <= 0:
         return None
     meta = state.symbols.get(symbol)
     if meta is None:
@@ -75,9 +100,11 @@ def price_of(state, symbol):
 
 def qty_for_value(state, symbol, value_quote):
     """Quantity of `symbol` worth `value_quote` (micro-USDC) at its latest close."""
+    if value_quote <= 0:
+        return 0
     raw = state.close(symbol)
     meta = state.symbols.get(symbol)
-    if raw is None or meta is None or raw == 0:
+    if raw is None or meta is None or raw <= 0:
         return 0
     quote_scale = 10 ** state.hello["capital"]["quote_scale"]
     return (value_quote * 10 ** (meta["qty_scale"] + meta["price_scale"])
@@ -104,25 +131,20 @@ def on_batch(state, batch):
 
     last = {s: closes[s][-1] for s in symbols}
 
-    def sma(s):
-        h = closes[s]
-        return sum(h[-SMA_N:]) / SMA_N
-
-    def mom(s, n):
-        h = closes[s]
-        return h[-1] / h[-1 - n] - 1
-
     # Regime: at least half the universe in an uptrend (24h momentum > 0
     # and close above its SMA-24).
-    uptrend = sum(1 for s in symbols if mom(s, MOM_SLOW_N) > 0 and last[s] > sma(s))
+    uptrend = sum(1 for s in symbols if _is_uptrend(closes[s]))
     regime_up = uptrend * 2 >= len(symbols)
 
-    # Ranked momentum candidates.
+    # Ranked momentum candidates: above SMA-24, 12h momentum > +2%,
+    # 24h momentum > 0, best 12h momentum first (ties broken by symbol
+    # so the ranking is deterministic).
     scored = []
     for s in symbols:
-        if (last[s] > sma(s) and mom(s, MOM_FAST_N) > ENTER_BPS / 10_000
-                and mom(s, MOM_SLOW_N) > 0):
-            scored.append((s, mom(s, MOM_FAST_N)))
+        if (last[s] > _sma(closes[s], SMA_N)
+                and _momentum(closes[s], MOM_FAST_N) > ENTER_BPS / 10_000
+                and _momentum(closes[s], MOM_SLOW_N) > 0):
+            scored.append((s, _momentum(closes[s], MOM_FAST_N)))
     scored.sort(key=lambda x: (-x[1], x[0]))
     target = set()
     if regime_up:
@@ -130,16 +152,17 @@ def on_batch(state, batch):
             target.add(s)
 
     # Dip leg: symbols in a sharp 24h drop open a dip trade; a live dip trade
-    # exits on a +2% 24h rebound or after DIP_HOLD_BARS bars.
+    # exits on a +2% 24h rebound or after DIP_HOLD_BARS bars. A trade whose
+    # position is gone (sold, or its buy never filled) is forgotten.
     dip_target = set()
     for s in symbols:
-        if mom(s, DIP_N) < -DIP_BPS / 10_000 and s not in dip_entry_bar:
+        if _momentum(closes[s], DIP_N) < -DIP_BPS / 10_000 and s not in dip_entry_bar:
             dip_target.add(s)
     for s in sorted(dip_entry_bar):
         held_qty = state.positions.get(s).qty if state.positions.get(s) else 0
         if held_qty <= 0:
             dip_entry_bar.pop(s, None)
-        elif (mom(s, DIP_N) > DIP_EXIT_BPS / 10_000
+        elif (_momentum(closes[s], DIP_N) > DIP_EXIT_BPS / 10_000
                 or state.seq - dip_entry_bar[s] >= DIP_HOLD_BARS):
             dip_entry_bar.pop(s, None)
         else:
@@ -151,6 +174,7 @@ def on_batch(state, batch):
     equity = state.equity
     min_notional = int(state.hello["fees"]["min_notional_quote_units"])
     max_orders = int(state.hello["caps"]["max_orders_per_bar"])
+    # Equal-weight slot, capped at the 25% per-symbol weight cap.
     per = equity // TOP_K
     cap25 = 2500 * equity // 10_000
     if per > cap25:
@@ -169,7 +193,7 @@ def on_batch(state, batch):
             continue
         hw = trail_high.get(s)
         trail_hit = hw is not None and last[s] < hw * (1 - TRAIL_BPS / 10_000)
-        if s not in target or last[s] < sma(s) or trail_hit:
+        if s not in target or last[s] < _sma(closes[s], SMA_N) or trail_hit:
             qty = state.positions[s].qty
             if qty > 0:
                 orders.append({"side": "sell", "symbol": s, "qty": qty,
@@ -196,7 +220,10 @@ def on_batch(state, batch):
         cash_left -= want
         held.add(s)
 
-    # Dip entries: half a momentum slot, funded by cash on hand.
+    # Dip entries: half a momentum slot, funded by cash on hand. The buy
+    # is also capped by the symbol's remaining weight room, so a dip buy
+    # can never push a symbol past the 25% per-symbol cap (e.g. when a
+    # previous partial fill already left it near the cap).
     dip_per = per // DIP_SIZE_DIV
     for s in sorted(dip_target):
         if s in held:
@@ -204,6 +231,9 @@ def on_batch(state, batch):
         want = dip_per
         if want > cash_left:
             want = cash_left
+        room = state.weight_room(s)
+        if want > room:
+            want = room
         if want < min_notional:
             continue
         orders.append({"side": "buy", "symbol": s, "notional_quote_units": want,
